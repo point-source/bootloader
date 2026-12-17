@@ -83,7 +83,10 @@ class NHIRing0Tracer:
         self.ident = f"NHIRing0Tracer@{acio}"
         self.nhi = hv.adt[f"/arm-io/{acio}"].get_reg(0)[0]
         dart_path = f"/arm-io/dart-{acio}"
-        self.dart = DART.from_adt(hv.u, dart_path)
+        # The DART is set up on the first doorbell: before that the ACIO may be
+        # power-gated, and touching its DART registers then is an external abort.
+        self.dart_path = dart_path
+        self.dart = None
         self.tx_sid = self._mapper_sid(f"{dart_path}/mapper-{acio}-tx-0", 0)
         self.rx_sid = self._mapper_sid(f"{dart_path}/mapper-{acio}-rx-0", 16)
         self.last_tx = None
@@ -125,6 +128,8 @@ class NHIRing0Tracer:
         return (hi << 32) | lo, size
 
     def _read(self, sid, iova, size):
+        if self.dart is None:
+            self.dart = DART.from_adt(self.hv.u, self.dart_path)
         try:
             return self.dart.ioread(sid, iova, size)
         except Exception as e:
@@ -158,6 +163,8 @@ class NHIRing0Tracer:
             self.log(f"TX ring 0 at {base:#x}, size reg {size:#x}")
             self.tx_ring = (base, size)
             self.last_tx = None
+            if self.dart is not None:
+                self.dart.invalidate_cache()
         for slot in self._slots(self.last_tx, prod, nslots):
             self._desc("TX", self.tx_sid, base, slot)
         self.last_tx = prod
@@ -170,6 +177,8 @@ class NHIRing0Tracer:
             self.log(f"RX ring 0 at {base:#x}, size reg {size:#x}")
             self.rx_ring = (base, size)
             self.last_rx = None
+            if self.dart is not None:
+                self.dart.invalidate_cache()
         for slot in self._slots(self.last_rx, cons, nslots):
             self._desc("RX", self.rx_sid, base, slot, frame=(size >> 16) or 0x100)
         self.last_rx = cons
