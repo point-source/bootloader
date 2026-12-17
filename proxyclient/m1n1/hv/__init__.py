@@ -1877,6 +1877,18 @@ class HV(Reloadable):
         guest_base += align(tc_size)
         self.guest_base = guest_base
         mem_top = self.u.ba.phys_base + self.u.ba.mem_size
+        if not self.u.cpu_features.apple_sysregs_unlocked:
+            # The SPTM emulator maps the guest physmap linearly from virt_base, but XNU
+            # places kernel heap allocations from VM_MIN_KERNEL_ADDRESS + 64 GiB upward.
+            # On larger machines the two would overlap and XNU would remap physmap pages
+            # out from under itself, so keep the guest's RAM below that boundary.
+            physmap_limit = 0xfffffe1000000000
+            virt_base = 0xfffffe0010000000 + (phys_base & (32 * 1024 * 1024 - 1))
+            max_size = physmap_limit - virt_base
+            if mem_top - phys_base > max_size:
+                print(f"Limiting guest RAM to 0x{max_size:x} bytes to keep the physmap "
+                      "below the XNU kernel heap")
+                mem_top = phys_base + max_size
         mem_size = mem_top - phys_base
 
         print(f"Physical memory: 0x{phys_base:x} .. 0x{mem_top:x}")
