@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, secrets
+import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, secrets, time
 from construct import *
 
 from ..asm import ARMAsm
@@ -124,6 +124,9 @@ class HV(Reloadable):
         self.hvcall_handlers = {}
         self.switching_context = False
         self.show_timestamps = False
+        # Host wall-clock time on every log line, to line up tracer output with
+        # other host-side logs (such as a timestamped vuart capture).
+        self.host_timestamps = bool(os.environ.get("M1N1_HV_HOSTTIME", ""))
         self.virtio_devs = {}
         self.sptm_symbols = None
         self.sptm_panic_state_pa = 0
@@ -152,11 +155,13 @@ class HV(Reloadable):
 
     def log(self, s, *args, show_cpu=True, console=True, **kwargs):
         prefix = ""
+        if self.host_timestamps:
+            prefix = f"[{time.time():.3f}] "
         if self.ctx is not None and show_cpu:
             ts=""
             if self.show_timestamps:
                 ts = f"[{self.u.mrs(CNTPCT_EL0):#x}]"
-            prefix = ts + f"[cpu{self.ctx.cpu_id}] "
+            prefix += ts + f"[cpu{self.ctx.cpu_id}] "
         if console:
             print(prefix + s, *args, **kwargs)
         if self.print_tracer.log_file:

@@ -1154,11 +1154,13 @@ class DCPDPTXPortEpicTracer(EPICServiceTracer):
         unk1, target = struct.unpack("<II40x", data)
         target = DCPDPTXRemotePortTarget(target)
         self.log(f"> validateConnection(target={target}, unk1=0x{unk1:x})")
+        chexdump(data, print_fn=self.log)
     @epic_service_reply(0, 12)
     def validateConnection_reply(self, data):
         unk1, target = struct.unpack("<II40x", data)
         target = DCPDPTXRemotePortTarget(target)
         self.log(f"< validateConnection(target={target}, unk1=0x{unk1:x})")
+        chexdump(data, print_fn=self.log)
 
     @epic_service_cmd(8, 8)
     def hotPlugDetectChangeOccurred(self, data):
