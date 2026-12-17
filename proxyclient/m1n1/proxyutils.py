@@ -76,6 +76,10 @@ class ProxyUtils(Reloadable):
         if os.environ.get("M1N1HEAP", ""):
             self.heap_base = int(os.environ.get("M1N1HEAP", ""), 16)
 
+        # The hypervisor's own page tables come from the m1n1 heap and grow as guest RAM
+        # changes memory type; large-RAM SPTM guests can outgrow the default.
+        if os.environ.get("M1N1_HEAP_MB", ""):
+            m1n1_heap = int(os.environ["M1N1_HEAP_MB"]) << 20
         self.heap_base += m1n1_heap
         try:
             p.heapblock_set_limit(self.heap_base)
