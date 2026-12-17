@@ -43,6 +43,7 @@ struct hv_secondary_info_t {
     uint64_t mdscr;
     uint64_t amx_ctl;
     uint64_t apvmkeylo, apvmkeyhi, apsts;
+    uint64_t pac_keys[10];
     uint64_t actlr_el2;
     uint64_t actlr_el1;
     uint64_t cnthctl;
@@ -188,6 +189,42 @@ static void hv_set_gxf_vbar(void)
     msr(SYS_IMP_APL_VBAR_GL1, _hv_vectors_start);
 }
 
+/*
+ * The boot CPU enters m1n1 with the PAC keys already programmed, but
+ * secondaries come up with zero keys. An SPTM guest expects them to be set
+ * before it runs and never programs them itself, so a thread signed on one
+ * core fails authentication on another. Give every guest CPU the boot CPU's
+ * keys.
+ */
+static void hv_save_pac_keys(u64 *keys)
+{
+    keys[0] = mrs(s3_0_c2_c1_0); // APIAKeyLo
+    keys[1] = mrs(s3_0_c2_c1_1);
+    keys[2] = mrs(s3_0_c2_c1_2); // APIBKeyLo
+    keys[3] = mrs(s3_0_c2_c1_3);
+    keys[4] = mrs(s3_0_c2_c2_0); // APDAKeyLo
+    keys[5] = mrs(s3_0_c2_c2_1);
+    keys[6] = mrs(s3_0_c2_c2_2); // APDBKeyLo
+    keys[7] = mrs(s3_0_c2_c2_3);
+    keys[8] = mrs(s3_0_c2_c3_0); // APGAKeyLo
+    keys[9] = mrs(s3_0_c2_c3_1);
+}
+
+static void hv_load_pac_keys(const u64 *keys)
+{
+    msr(s3_0_c2_c1_0, keys[0]);
+    msr(s3_0_c2_c1_1, keys[1]);
+    msr(s3_0_c2_c1_2, keys[2]);
+    msr(s3_0_c2_c1_3, keys[3]);
+    msr(s3_0_c2_c2_0, keys[4]);
+    msr(s3_0_c2_c2_1, keys[5]);
+    msr(s3_0_c2_c2_2, keys[6]);
+    msr(s3_0_c2_c2_3, keys[7]);
+    msr(s3_0_c2_c3_0, keys[8]);
+    msr(s3_0_c2_c3_1, keys[9]);
+    sysop("isb");
+}
+
 void hv_start(void *entry, u64 regs[4])
 {
     if (boot_cpu_idx == -1) {
@@ -220,6 +257,7 @@ void hv_start(void *entry, u64 regs[4])
     hv_secondary_info.mdcr = mrs(MDCR_EL2);
     hv_secondary_info.mdscr = mrs(MDSCR_EL1);
     hv_secondary_info.amx_ctl = mrs(SYS_IMP_APL_AMX_CTL_EL2);
+    hv_save_pac_keys(hv_secondary_info.pac_keys);
     hv_secondary_info.apvmkeylo = mrs(SYS_IMP_APL_APVMKEYLO_EL2);
     hv_secondary_info.apvmkeyhi = mrs(SYS_IMP_APL_APVMKEYHI_EL2);
     hv_secondary_info.apsts = mrs(SYS_IMP_APL_APSTS_EL12);
@@ -280,6 +318,7 @@ void hv_start(void *entry, u64 regs[4])
 
 static void hv_init_secondary(struct hv_secondary_info_t *info)
 {
+    hv_load_pac_keys(info->pac_keys);
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
 
