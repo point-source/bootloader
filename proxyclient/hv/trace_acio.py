@@ -14,6 +14,8 @@
 # From the hypervisor shell afterwards:
 #   acio_list()                    - show every node that matched and its ranges
 #   acio_trace("acio1", "apciec1") - trace only these nodes (stops the others)
+#   acio_trace("atc-phy0", "atc0-dpxbar", regs={"atc-phy0": [2, 5, 7]})
+#                                  - limit a node to some of its reg ranges
 #   acio_trace_all()               - trace every matched node again
 #   acio_stop()                    - stop all tracers from this script
 #   acio_verbose(n)                - 1: writes only, 2: reads and writes,
@@ -23,6 +25,7 @@
 # prefixes to ACIO_DEFAULT_PREFIXES or pass them to acio_trace().
 
 import re
+import time
 
 from m1n1.hv import TraceMode
 from m1n1.trace import Tracer
@@ -39,9 +42,10 @@ class AcioRawTracer(Tracer):
     node[reg]+offset. Back-to-back reads of the same register that return
     the same value are folded into a single "repeated N times" line."""
 
-    def __init__(self, hv, devpath, verbose=2, mode=TraceMode.ASYNC):
+    def __init__(self, hv, devpath, verbose=2, mode=TraceMode.ASYNC, regs=None):
         super().__init__(hv, verbose=verbose, ident=f"{type(self).__name__}@{devpath}")
         self.devpath = devpath
+        self.regs = regs
         self.dev = hv.adt[devpath]
         self.label = devpath.rsplit("/", 1)[-1]
         self.mode = mode
@@ -57,6 +61,8 @@ class AcioRawTracer(Tracer):
             self.log("node has no reg property, nothing to trace")
             return
         for i in range(len(self.dev.reg)):
+            if self.regs is not None and i not in self.regs:
+                continue
             addr, size = self.dev.get_reg(i)
             if not size:
                 continue
@@ -95,8 +101,11 @@ class AcioRawTracer(Tracer):
         m = "+" if evt.flags.MULTI else " "
         width = 1 << evt.flags.WIDTH
         pc = f" pc={evt.pc:#x}" if self.verbose >= 3 else ""
-        self.log(f"MMIO: {t}.{width:<2}{m} {self.label}[{reg_index}]+{evt.addr - base:#07x}"
-                 f" = {evt.data:#x}{pc}")
+        # Host time of arrival. Events are batched, so this is only good for ordering
+        # against other host-timestamped logs (such as the vuart) to within a batch.
+        ts = time.time()
+        self.log(f"[{ts:.3f}] MMIO: {t}.{width:<2}{m} {self.label}[{reg_index}]+"
+                 f"{evt.addr - base:#07x} = {evt.data:#x}{pc}")
 
     def summary(self):
         """Print how often each register was accessed, busiest first."""
@@ -133,18 +142,21 @@ def acio_stop():
     _acio_tracers.clear()
 
 
-def _acio_start(paths, verbose):
+def _acio_start(paths, verbose, regs=None):
     acio_stop()
+    regs = regs or {}
     for path in paths:
-        t = AcioRawTracer(hv, path, verbose=verbose)
+        t = AcioRawTracer(hv, path, verbose=verbose, regs=regs.get(path.rsplit("/", 1)[-1]))
         t.start()
         _acio_tracers[path] = t
         print(f"trace_acio: tracing {path} ({len(t.zones)} ranges)")
 
 
-def acio_trace(*names, verbose=2):
+def acio_trace(*names, verbose=2, regs=None):
     """Trace only the named nodes. Accepts either full node names
-    ("acio1", "atc-phy0") or bare prefixes ("apciec" = every apciecN)."""
+    ("acio1", "atc-phy0") or bare prefixes ("apciec" = every apciecN).
+    regs limits a node to some of its reg ranges, e.g.
+    regs={"atc-phy0": [2, 5, 7, 8, 14, 39]}. Any node in /arm-io can be named."""
     existing = {c.name for c in hv.adt["/arm-io"]}
     paths = []
     for n in names:
@@ -154,7 +166,7 @@ def acio_trace(*names, verbose=2):
             paths.extend(_acio_find_nodes([n]))
     if not paths:
         print(f"trace_acio: no nodes matched {names}")
-    _acio_start(paths, verbose)
+    _acio_start(paths, verbose, regs)
 
 
 def acio_trace_all(verbose=2):
