@@ -1338,6 +1338,80 @@ static const char *pcie_compatibles[] = {
     "apple,t8132-pcie-tunnel",
 };
 
+static const struct adt_tunable_info pciec_tunables[] = {
+    {"atc-apcie-debug-tunables", "apple,tunable-debug", 0, 0x2000, true},
+    {"atc-apcie-fabric-tunables", "apple,tunable-fabric", 0, 0x4000, true},
+    {"atc-apcie-rc-tunables", "apple,tunable-rc", 0, 0x4000, true},
+};
+static const struct adt_tunable_info pciec_port_tunable = {
+    .adt_name = "apcie-config-tunables",
+    .fdt_name = "apple,tunable",
+    .reg_offset = 0,
+    .reg_size = 0x4000,
+    .required = true,
+};
+
+/*
+ * Each ADT apciecN node names the ACIO it tunnels through in "acio-parent".
+ * Use that instead of index-based devicetree aliases, which upstream drops.
+ */
+static int adt_find_apciec_for_acio(int acio_adt_node)
+{
+    u32 acio_phandle;
+    if (ADT_GETPROP(adt, acio_adt_node, "AAPL,phandle", &acio_phandle) < 0)
+        return -1;
+
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    if (arm_io < 0)
+        return -1;
+
+    int node = arm_io;
+    ADT_FOREACH_CHILD(adt, node)
+    {
+        u32 len;
+        const char *compat = adt_getprop(adt, node, "compatible", &len);
+        if (!compat || len < 8 || strncmp(compat, "apciec,", 7))
+            continue;
+
+        u32 parent;
+        if (ADT_GETPROP(adt, node, "acio-parent", &parent) < 0)
+            continue;
+        if (parent == acio_phandle)
+            return node;
+    }
+
+    return -1;
+}
+
+static int dt_copy_pciec_tunables(int adt_node, int fdt_node)
+{
+    int ret;
+
+    int fdt_port_node = fdt_first_subnode(dt, fdt_node);
+    if (fdt_port_node < 0)
+        bail("FDT: Unable to find port node for %s\n", fdt_get_name(dt, fdt_node, NULL));
+
+    ret = dt_append_acio_tunable(adt_node, fdt_port_node, &pciec_port_tunable);
+    if (ret)
+        bail_cleanup("PCIEC: unable to convert '%s' tunable", pciec_port_tunable.adt_name);
+
+    for (size_t i = 0; i < ARRAY_SIZE(pciec_tunables); ++i) {
+        ret = dt_append_acio_tunable(adt_node, fdt_node, &pciec_tunables[i]);
+        if (ret)
+            bail_cleanup("PCIEC: unable to convert '%s' tunable", pciec_tunables[i].adt_name);
+    }
+
+    return 0;
+
+err:
+    for (size_t i = 0; i < ARRAY_SIZE(pciec_tunables); ++i)
+        fdt_delprop(dt, fdt_node, pciec_tunables[i].fdt_name);
+    if (fdt_port_node >= 0)
+        fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
+
+    return -1;
+}
+
 struct acio_match_data {
     u64 router_uuid;
     bool v2;
@@ -1367,6 +1441,12 @@ static int dt_copy_acio_tunables(void *dt, int adt_node, int fdt_node, int index
         if (dt_node_is_compatible(dt, node, pcie_compatibles, ARRAY_SIZE(pcie_compatibles))) {
             __dt_copy_acio_tunables(adt_node, node, usb4_pcie_adapter_tunables,
                                     ARRAY_SIZE(usb4_pcie_adapter_tunables));
+
+            int apciec = adt_find_apciec_for_acio(adt_node);
+            if (apciec < 0)
+                printf("ADT: no apciec node for %s\n", adt_get_name(adt, adt_node));
+            else
+                dt_copy_pciec_tunables(apciec, node);
             continue;
         }
 
@@ -1408,77 +1488,6 @@ static int dt_set_acio_tunables(void)
     kboot_setup_matching_nodes(dt, MAX_CIO_DEVS, "acio", ADT_T6040_USB4_ACIO_REG_NUM,
                                acio_compatibles, ARRAY_SIZE(acio_compatibles),
                                FDT_T8103_USB4_ACIO_REG_NUM, dt_copy_acio_tunables, &v2);
-
-    return 0;
-}
-
-static const struct adt_tunable_info pciec_tunables[] = {
-    {"atc-apcie-debug-tunables", "apple,tunable-debug", 0, 0x2000, true},
-    {"atc-apcie-fabric-tunables", "apple,tunable-fabric", 0, 0x4000, true},
-    {"atc-apcie-rc-tunables", "apple,tunable-rc", 0, 0x4000, true},
-};
-static const struct adt_tunable_info pciec_port_tunable = {
-    .adt_name = "apcie-config-tunables",
-    .fdt_name = "apple,tunable",
-    .reg_offset = 0,
-    .reg_size = 0x4000,
-    .required = true,
-};
-
-static int dt_copy_pciec_tunables(const char *adt_path, const char *dt_alias)
-{
-    int ret;
-    int adt_node = adt_path_offset(adt, adt_path);
-
-    if (adt_node < 0)
-        return -1;
-
-    const char *fdt_path = fdt_get_alias(dt, dt_alias);
-    if (fdt_path == NULL)
-        bail("FDT: Unable to find alias %s\n", dt_alias);
-
-    int fdt_node = fdt_path_offset(dt, fdt_path);
-    if (fdt_node < 0)
-        bail("FDT: Unable to find path %s for alias %s\n", fdt_path, dt_alias);
-
-    int fdt_port_node = fdt_first_subnode(dt, fdt_node);
-    if (fdt_port_node < 0)
-        bail("FDT: Unable to find port node for %s\n", fdt_path);
-
-    ret = dt_append_acio_tunable(adt_node, fdt_port_node, &pciec_port_tunable);
-    if (ret)
-        bail_cleanup("PCIEC: unable to convert '%s' tunable", pciec_tunables[0].adt_name);
-
-    for (size_t i = 0; i < sizeof(pciec_tunables) / sizeof(*pciec_tunables); ++i) {
-        ret = dt_append_acio_tunable(adt_node, fdt_node, &pciec_tunables[i]);
-        if (ret)
-            bail_cleanup("PCIEC: unable to convert '%s' tunable", pciec_tunables[i].adt_name);
-    }
-
-    return 0;
-
-err:
-    for (size_t i = 0; i < sizeof(pciec_tunables) / sizeof(*pciec_tunables); ++i)
-        fdt_delprop(dt, fdt_node, pciec_tunables[i].fdt_name);
-    fdt_delprop(dt, fdt_port_node, pciec_port_tunable.fdt_name);
-
-    return -1;
-}
-
-static int dt_set_pcie_tunables(void)
-{
-    char adt_path[32];
-    char fdt_alias[32];
-
-    for (int i = 0; i < MAX_CIO_DEVS; ++i) {
-        memset(adt_path, 0, sizeof(adt_path));
-        snprintf(adt_path, sizeof(adt_path), "/arm-io/apciec%d", i);
-
-        memset(fdt_alias, 0, sizeof(adt_path));
-        snprintf(fdt_alias, sizeof(fdt_alias), "usb4_%d_pcie", i);
-
-        dt_copy_pciec_tunables(adt_path, fdt_alias);
-    }
 
     return 0;
 }
@@ -3157,8 +3166,6 @@ int kboot_prepare_dt(void *fdt)
     if (kboot_setup_atc(dt))
         return -1;
     if (dt_set_acio_tunables())
-        return -1;
-    if (dt_set_pcie_tunables())
         return -1;
     if (dt_set_display())
         return -1;
