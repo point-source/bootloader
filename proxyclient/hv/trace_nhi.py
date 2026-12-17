@@ -78,7 +78,6 @@ def _packet_len(buf):
 class NHIRing0Tracer:
     def __init__(self, hv, acio="acio0"):
         self.hv = hv
-        self.u = hv.u
         self.acio = acio
         self.ident = f"NHIRing0Tracer@{acio}"
         self.nhi = hv.adt[f"/arm-io/{acio}"].get_reg(0)[0]
@@ -122,9 +121,9 @@ class NHIRing0Tracer:
         self.zones = []
 
     def _ring(self, base_off):
-        lo = self.u.read32(self.nhi + base_off)
-        hi = self.u.read32(self.nhi + base_off + 4)
-        size = self.u.read32(self.nhi + base_off + 0xc)
+        lo = self.hv.p.read32(self.nhi + base_off)
+        hi = self.hv.p.read32(self.nhi + base_off + 4)
+        size = self.hv.p.read32(self.nhi + base_off + 0xc)
         return (hi << 32) | lo, size
 
     def _read(self, sid, iova, size):
@@ -265,7 +264,8 @@ class NHIRing0Tracer:
         return True
 
 
-_nhi_tracers = {}
+# Keep running tracers across a reload of this script.
+_nhi_tracers = globals().get("_nhi_tracers", {})
 
 
 def nhi_stop():
@@ -293,4 +293,5 @@ def nhi_raw(on=True):
         t.raw = on
 
 
-nhi_trace("acio0")
+if not _nhi_tracers:
+    nhi_trace("acio0")
