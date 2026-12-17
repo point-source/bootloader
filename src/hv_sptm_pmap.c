@@ -311,11 +311,34 @@ bool sptm_configure_shared_region(struct exc_info *ctx)
     return true;
 }
 
+/*
+ * XNU writes to the read-only zone by switching one SPRR_PERM_EL1 index to
+ * writable for the length of the copy. SPRR is locked on M4+ SoCs, so the HV
+ * can only shadow that register and the hardware never sees the switch: the
+ * copy takes an EL1 permission fault. Map RO-zone frames writable at EL1
+ * instead. The guest loses its RO-zone protection; nothing else changes.
+ */
+static u64 sptm_fixup_leaf(u64 pte)
+{
+    if (cpu_features->apple_sysregs_unlocked || !(pte & 1))
+        return pte;
+
+    // AP = 0b10 is read-only and EL1-only; clear AP[2] to make it read-write.
+    if ((pte & (3ULL << 6)) != BIT(7))
+        return pte;
+
+    u8 *entry = sptm_frame_entry(pte & 0x0000ffffffffc000ULL);
+    if (!entry || entry[2] != sptm.ft.xnu_rozone)
+        return pte;
+
+    return pte & ~BIT(7);
+}
+
 bool sptm_map_page(struct exc_info *ctx)
 {
     u64 root = ctx->regs[0];
     u64 va = ctx->regs[1];
-    u64 pte = ctx->regs[2];
+    u64 pte = sptm_fixup_leaf(ctx->regs[2]);
     struct sptm_geometry geometry;
     u64 slot = sptm_walk(root, va, 3, &geometry);
     if (!slot) {
@@ -400,7 +423,7 @@ static void sptm_update_leaf(u64 slot, u64 template, u64 mask, u64 scratch)
 {
     u64 old = read64(slot);
     write64(scratch, old);
-    write64(slot, (old & ~mask) | (template & mask));
+    write64(slot, sptm_fixup_leaf((old & ~mask) | (template & mask)));
 }
 
 // Clear a leaf if it is mapped, recording the displaced PTE in scratch.
