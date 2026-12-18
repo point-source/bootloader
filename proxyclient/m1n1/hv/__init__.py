@@ -111,7 +111,8 @@ class HV(Reloadable):
         self.shell_locals = {}
         self.xnu_mode = False
         self._update_shell_locals()
-        self.wdt_cpu = None
+        # M1N1_HV_WDT_CPU=n reserves CPU n for the HV watchdog (removed from the guest).
+        self.wdt_cpu = int(os.environ["M1N1_HV_WDT_CPU"]) if os.environ.get("M1N1_HV_WDT_CPU") else None
         self.smp = True
         self.hook_exceptions = False
         self.started_cpus = {}
@@ -1890,6 +1891,8 @@ class HV(Reloadable):
             physmap_limit = 0xfffffe1000000000
             virt_base = 0xfffffe0010000000 + (phys_base & (32 * 1024 * 1024 - 1))
             max_size = physmap_limit - virt_base
+            if os.environ.get("M1N1_HV_MAX_MEM_GIB", ""):
+                max_size = min(max_size, int(os.environ["M1N1_HV_MAX_MEM_GIB"]) << 30)
             if mem_top - phys_base > max_size:
                 print(f"Limiting guest RAM to 0x{max_size:x} bytes to keep the physmap "
                       "below the XNU kernel heap")
