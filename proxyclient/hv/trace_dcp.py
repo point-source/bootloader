@@ -131,6 +131,18 @@ class AFKEp(EP):
 
     Hello =         msg_log(0xa3, DIR.TX)
 
+    # Newer firmware signals AP->DCP ring writes with 0x85 too, instead of 0xa2.
+    @msg(0x85, DIR.TX, AFKEPMessage)
+    def Send85(self, msg):
+        self.log(f">TX msg:{msg}")
+        if self.txbuf is None:
+            self.create_bufs()
+        if self.txbuf is None:
+            return True
+        for data in self.txbuf.read():
+            self.handle_ipc(data, dir=">")
+        return True
+
     @msg(0x85, DIR.RX, AFKEPMessage)
     def Recv(self, msg):
         self.log(f"<RX msg:{msg}")
@@ -304,6 +316,14 @@ class EPICEp(AFKEp):
             self.serv_names[i.NAME] = i
 
     def handle_ipc(self, data, dir=None):
+        # A message this tracer cannot parse must not stop the guest: log it raw.
+        try:
+            return self._handle_ipc(data, dir)
+        except Exception as e:
+            self.log(f"{dir}EPIC: undecodable message ({type(e).__name__}: {e}), {len(data)} bytes")
+            chexdump(data[:256], print_fn=self.log)
+
+    def _handle_ipc(self, data, dir=None):
         fd = BytesIO(data)
         hdr = EPICHeader.parse_stream(fd)
         sub = EPICSubHeader.parse_stream(fd)
@@ -1426,7 +1446,12 @@ class DCPTracer(ASCTracer):
     }
 
     def handle_msg(self, direction, r0, r1):
-        super().handle_msg(direction, r0, r1)
+        # Never let a message this tracer cannot decode stop the guest.
+        try:
+            super().handle_msg(direction, r0, r1)
+        except Exception as e:
+            self.log(f"undecodable mailbox message dir={direction} r0={getattr(r0, 'value', r0)} "
+                     f"r1={getattr(r1, 'value', r1)}: {type(e).__name__}: {e}")
         #iomon.poll()
 
 # get get the SID used by DCP from the only child of "dart-dcp*"
