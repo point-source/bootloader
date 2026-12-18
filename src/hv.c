@@ -422,8 +422,6 @@ void hv_exit_cpu(int cpu)
 
 void hv_rendezvous(void)
 {
-    int timeout = 1000000;
-
     if (!__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE))
         return;
 
@@ -434,7 +432,12 @@ void hv_rendezvous(void)
         }
     }
 
-    while (timeout--) {
+    /*
+     * Wait by time, not by loop count: a core coming out of a deep idle state can take
+     * longer than a fixed number of polls on a fast CPU.
+     */
+    u64 t0 = get_ticks();
+    while (ticks_to_msecs(get_ticks() - t0) < 500) {
         if (!__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE))
             return;
     }
