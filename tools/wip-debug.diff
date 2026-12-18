@@ -1,0 +1,322 @@
+diff --git a/proxyclient/m1n1/hv/__init__.py b/proxyclient/m1n1/hv/__init__.py
+index 1321c997..3c949012 100644
+--- a/proxyclient/m1n1/hv/__init__.py
++++ b/proxyclient/m1n1/hv/__init__.py
+@@ -1877,6 +1877,21 @@ class HV(Reloadable):
+         guest_base += align(tc_size)
+         self.guest_base = guest_base
+         mem_top = self.u.ba.phys_base + self.u.ba.mem_size
++        if not self.u.cpu_features.apple_sysregs_unlocked:
++            # The SPTM emulator maps the guest physmap linearly from virt_base, but XNU
++            # places kernel heap allocations from VM_MIN_KERNEL_ADDRESS + 64 GiB upward.
++            # On larger machines the two would overlap and XNU would remap physmap pages
++            # out from under itself, so keep the guest's RAM below that boundary.
++            physmap_limit = 0xfffffe1000000000
++            virt_base = 0xfffffe0010000000 + (phys_base & (32 * 1024 * 1024 - 1))
++            max_size = physmap_limit - virt_base
++            if mem_top - phys_base > max_size:
++                print(f"Limiting guest RAM to 0x{max_size:x} bytes to keep the physmap "
++                      "below the XNU kernel heap")
++                mem_top = phys_base + max_size
++        max_gib = os.environ.get("M1N1_HV_MAX_MEM_GIB")
++        if max_gib:
++            mem_top = min(mem_top, phys_base + (int(max_gib) << 30))
+         mem_size = mem_top - phys_base
+ 
+         print(f"Physical memory: 0x{phys_base:x} .. 0x{mem_top:x}")
+diff --git a/proxyclient/m1n1/proxyutils.py b/proxyclient/m1n1/proxyutils.py
+index 088f846d..c59f73ea 100644
+--- a/proxyclient/m1n1/proxyutils.py
++++ b/proxyclient/m1n1/proxyutils.py
+@@ -76,6 +76,10 @@ class ProxyUtils(Reloadable):
+         if os.environ.get("M1N1HEAP", ""):
+             self.heap_base = int(os.environ.get("M1N1HEAP", ""), 16)
+ 
++        # The hypervisor's own page tables come from the m1n1 heap and grow as guest RAM
++        # changes memory type; large-RAM SPTM guests can outgrow the default.
++        if os.environ.get("M1N1_HEAP_MB", ""):
++            m1n1_heap = int(os.environ["M1N1_HEAP_MB"]) << 20
+         self.heap_base += m1n1_heap
+         try:
+             p.heapblock_set_limit(self.heap_base)
+diff --git a/src/hv.c b/src/hv.c
+index 50105d93..22ffd85b 100644
+--- a/src/hv.c
++++ b/src/hv.c
+@@ -316,9 +316,20 @@ void hv_start(void *entry, u64 regs[4])
+     spin_unlock(&bhl);
+ }
+ 
++// DBG: how far each secondary got in hv_init_secondary.
++static volatile u64 hv_dbg_stage[MAX_CPUS];
++static void hv_dbg_mark(u64 stage)
++{
++    hv_dbg_stage[smp_id()] = stage;
++    dc_civac_range((void *)&hv_dbg_stage[smp_id()], sizeof(u64));
++    sysop("dsb sy");
++}
++
+ static void hv_init_secondary(struct hv_secondary_info_t *info)
+ {
++    hv_dbg_mark(1);
+     hv_load_pac_keys(info->pac_keys);
++    hv_dbg_mark(2);
+     // Give the guest this core's identity instead of stale firmware state.
+     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
+ 
+@@ -369,7 +380,9 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+     if (gxf_enabled())
+         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+ 
++    hv_dbg_mark(3);
+     hv_arm_tick(true);
++    hv_dbg_mark(4);
+ }
+ 
+ static void hv_enter_secondary(void *entry, u64 regs[4])
+@@ -399,9 +412,26 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
+                               &hv_secondary_info.guest_vbar, &hv_secondary_info.guest_sctlr);
+     }
+ 
++    printf("HV: DBG start cpu %d: prepared\n", cpu);
+     mmu_init_secondary(cpu);
++    hv_dbg_stage[cpu] = 0;
++    dc_civac_range((void *)&hv_dbg_stage[cpu], sizeof(u64));
++    sysop("dsb sy");
++    printf("HV: DBG start cpu %d: mmu ok, calling init\n", cpu);
+     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
+-    smp_wait(cpu);
++    {
++        u64 t0 = get_ticks();
++        bool warned = false;
++        while (spin_table_busy(cpu)) {
++            if (!warned && ticks_to_msecs(get_ticks() - t0) > 2000) {
++                dc_civac_range((void *)&hv_dbg_stage[cpu], sizeof(u64));
++                sysop("dsb sy");
++                printf("HV: DBG cpu %d stuck in init, stage %ld\n", cpu, hv_dbg_stage[cpu]);
++                warned = true;
++            }
++        }
++    }
++    printf("HV: DBG start cpu %d: init done\n", cpu);
+ 
+     memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
+     sysop("dsb ishst");
+diff --git a/src/hv_sptm_nvme.c b/src/hv_sptm_nvme.c
+index b374c050..80b98767 100644
+--- a/src/hv_sptm_nvme.c
++++ b/src/hv_sptm_nvme.c
+@@ -21,6 +21,17 @@ static bool sptm_nvme_map_pages(struct exc_info *ctx)
+     struct sptm_nvme_command *command = sptm_nvme_command(cid);
+     u8 template[SPTM_NVME_TCB_SIZE];
+ 
++    // DBG: drop any stale lines so we see what the guest wrote even if it used a non-cacheable
++    // mapping.
++    if (count) {
++        u64 before = read64(segment_pa);
++        dc_civac_range((void *)ALIGN_DOWN(segment_pa, 64), ALIGN_UP(count * sizeof(u64), 64) + 64);
++        sysop("dsb sy");
++        u64 after = read64(segment_pa);
++        if (before != after)
++            printf("HV: DBG nvme stale segment cid %u: %lx -> %lx\n", cid, before, after);
++    }
++
+     memcpy(template, (void *)sptm_pointer_pa(ctx->regs[2]), sizeof(template));
+     u8 dma_flags = template[0x01];
+     template[0x02] = cid;
+@@ -149,6 +160,22 @@ bool sptm_handle_nvme(struct exc_info *ctx, u32 endpoint)
+     u64 *args = ctx->regs;
+     bool handled = true;
+     spin_lock(&sptm.service_lock);
++    {
++        // DBG: log the first NVMe SPTM calls.
++        static int dbg_n;
++        if (dbg_n < 48) {
++            dbg_n++;
++            printf("HV: DBG nvme ep%u x0=%lx x1=%lx x2=%lx x3=%lx x4=%lx\n", endpoint, args[0],
++                   args[1], args[2], args[3], args[4]);
++            if (endpoint == 1) {
++                u32 *t = (u32 *)sptm_pointer_pa(args[2]);
++                printf("HV: DBG nvme tcb %08x %08x %08x %08x %08x %08x %08x %08x\n", t[0], t[1],
++                       t[2], t[3], t[4], t[5], t[6], t[7]);
++                u32 *c = (u32 *)sptm_pointer_pa(args[3]);
++                printf("HV: DBG nvme seg %08x %08x\n", c[0], c[1]);
++            }
++        }
++    }
+     switch (endpoint) {
+         case 0:
+             sysop("dsb sy");
+diff --git a/src/hv_sptm_pmap.c b/src/hv_sptm_pmap.c
+index 7d719d37..40ba6249 100644
+--- a/src/hv_sptm_pmap.c
++++ b/src/hv_sptm_pmap.c
+@@ -318,6 +318,36 @@ bool sptm_configure_shared_region(struct exc_info *ctx)
+  * copy takes an EL1 permission fault. Map RO-zone frames writable at EL1
+  * instead. The guest loses its RO-zone protection; nothing else changes.
+  */
++
++// DBG: report writes that would make a physmap leaf point away from its linear PA.
++static int sptm_dbg_physmap_reports;
++static void sptm_dbg_check(struct exc_info *ctx, u64 root, u64 va, u64 old, u64 pte,
++                           const char *what)
++{
++    if (root != sptm.kernel_root || va < sptm.physmap_base || va >= sptm.physmap_end)
++        return;
++    if (!(pte & 1))
++        return;
++    u64 linear = sptm_pointer_pa(va & ~SPTM_PAGE_MASK);
++    if ((pte & SPTM_DESC_PA_MASK_16K) == linear || sptm_dbg_physmap_reports >= 32)
++        return;
++    sptm_dbg_physmap_reports++;
++    printf("HV: DBG physmap clobber by %s: va %lx old %lx new %lx elr %lx lr %lx\n", what, va, old,
++           pte, ctx->elr, ctx->regs[30]);
++}
++
++// DBG: report the first unmaps inside the physmap.
++static int sptm_dbg_unmap_reports;
++static void sptm_dbg_unmap(struct exc_info *ctx, u64 root, u64 va, size_t count, const char *what)
++{
++    if (root != sptm.kernel_root || va < sptm.physmap_base || va >= sptm.physmap_end ||
++        sptm_dbg_unmap_reports >= 24)
++        return;
++    sptm_dbg_unmap_reports++;
++    printf("HV: DBG physmap unmap by %s: va %lx count %zu elr %lx lr %lx\n", what, va, count,
++           ctx->elr, ctx->regs[30]);
++}
++
+ static u64 sptm_fixup_leaf(u64 pte)
+ {
+     if (cpu_features->apple_sysregs_unlocked || !(pte & 1))
+@@ -360,6 +390,7 @@ bool sptm_map_page(struct exc_info *ctx)
+     if (!(old & 1) && (pte & 1))
+         sptm_adjust_table_valid(slot, 1);
+ 
++    sptm_dbg_check(ctx, root, va, old, pte, "map_page");
+     ctx->regs[0] = old & 1 ? SPTM_STATUS_MAP_VALID : SPTM_STATUS_SUCCESS;
+     write64(slot, pte);
+ 
+@@ -393,6 +424,7 @@ bool sptm_map_table(struct exc_info *ctx)
+         }
+     }
+ 
++    sptm_dbg_unmap(ctx, root, va, target_level, "map_table(level)");
+     u64 child = tte & geometry.descriptor_mask;
+     u64 attrs = tte & ~geometry.descriptor_mask;
+     for (size_t index = 0; index < geometry.page_ratio; index++) {
+@@ -410,6 +442,7 @@ bool sptm_unmap_table(struct exc_info *ctx)
+ {
+     struct sptm_geometry geometry;
+     u64 slot = sptm_walk(ctx->regs[0], ctx->regs[1], ctx->regs[2], &geometry);
++    sptm_dbg_unmap(ctx, ctx->regs[0], ctx->regs[1], ctx->regs[2], "unmap_table(level)");
+     slot &= ~(geometry.page_ratio * sizeof(u64) - 1);
+     for (size_t index = 0; index < geometry.page_ratio; index++)
+         write64(slot + index * sizeof(u64), 0);
+@@ -419,6 +452,15 @@ bool sptm_unmap_table(struct exc_info *ctx)
+ }
+ 
+ // Merge a template into a leaf, recording the displaced PTE in scratch.
++static void sptm_update_leaf_dbg(struct exc_info *ctx, u64 root, u64 va, u64 slot, u64 template,
++                                 u64 mask, const char *what)
++{
++    if (!slot)
++        return;
++    u64 old = read64(slot);
++    sptm_dbg_check(ctx, root, va, old, sptm_fixup_leaf((old & ~mask) | (template & mask)), what);
++}
++
+ static void sptm_update_leaf(u64 slot, u64 template, u64 mask, u64 scratch)
+ {
+     u64 old = read64(slot);
+@@ -473,10 +515,13 @@ bool sptm_update_region(struct exc_info *ctx)
+     u64 templates = sptm_pointer_pa(ctx->regs[3]);
+     u64 scratch = sptm_scratch_pa(ctx);
+     u64 mask = sptm_update_mask(flags);
+-    for (size_t index = 0; index < count; index++)
+-        sptm_update_leaf(sptm_walk(root, start + index * page_size, 3, NULL),
+-                         read64(templates + index * sizeof(u64)), mask,
+-                         scratch + index * sizeof(u64));
++    for (size_t index = 0; index < count; index++) {
++        u64 va = start + index * page_size;
++        u64 slot = sptm_walk(root, va, 3, NULL);
++        u64 template = read64(templates + index * sizeof(u64));
++        sptm_update_leaf_dbg(ctx, root, va, slot, template, mask, "update_region");
++        sptm_update_leaf(slot, template, mask, scratch + index * sizeof(u64));
++    }
+ 
+     // Do not invalidate a partial deferred alias batch.
+     return sptm_finish_update(ctx, count, flags & BIT(8));
+@@ -492,8 +537,10 @@ bool sptm_update_disjoint(struct exc_info *ctx)
+     u64 mask = sptm_update_mask(flags);
+     for (size_t index = 0; index < count; index++) {
+         u64 op = ops + index * 24;
+-        sptm_update_leaf(sptm_walk(read64(op), read64(op + 8), 3, NULL), read64(op + 16), mask,
+-                         scratch + index * sizeof(u64));
++        u64 slot = sptm_walk(read64(op), read64(op + 8), 3, NULL);
++        sptm_update_leaf_dbg(ctx, read64(op), read64(op + 8), slot, read64(op + 16), mask,
++                             "update_disjoint");
++        sptm_update_leaf(slot, read64(op + 16), mask, scratch + index * sizeof(u64));
+     }
+ 
+     return sptm_finish_update(ctx, count, flags & BIT(8));
+@@ -560,8 +607,10 @@ bool sptm_update_disjoint_multipage(struct exc_info *ctx)
+ 
+         for (size_t index = 0; index < inner_count; index++, scratch_index++) {
+             u64 op = stream + (used + index) * 24;
+-            sptm_update_leaf(sptm_walk(read64(op), read64(op + 8), 3, NULL), read64(op + 16), mask,
+-                             scratch + scratch_index * sizeof(u64));
++            u64 slot = sptm_walk(read64(op), read64(op + 8), 3, NULL);
++            sptm_update_leaf_dbg(ctx, read64(op), read64(op + 8), slot, read64(op + 16), mask,
++                                 "update_multipage");
++            sptm_update_leaf(slot, read64(op + 16), mask, scratch + scratch_index * sizeof(u64));
+             changed = true;
+         }
+         used += inner_count;
+@@ -584,6 +633,7 @@ bool sptm_unmap_region(struct exc_info *ctx)
+     u64 page_size = BIT(geometry.page_shift);
+     u64 scratch = sptm_scratch_pa(ctx);
+     bool changed = false;
++    sptm_dbg_unmap(ctx, root, start, count, "unmap_region");
+     for (size_t index = 0; index < count; index++)
+         sptm_unmap_leaf(sptm_walk(root, start + index * page_size, 3, NULL),
+                         scratch + index * sizeof(u64), &changed);
+@@ -599,6 +649,7 @@ bool sptm_unmap_disjoint(struct exc_info *ctx)
+     bool changed = false;
+     for (size_t index = 0; index < count; index++) {
+         u64 op = ops + index * 24;
++        sptm_dbg_unmap(ctx, read64(op), read64(op + 8), 1, "unmap_disjoint");
+         sptm_unmap_leaf(sptm_walk(read64(op), read64(op + 8), 3, NULL),
+                         scratch + index * sizeof(u64), &changed);
+     }
+diff --git a/src/smp.c b/src/smp.c
+index 9d870bbe..94654c14 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -506,6 +506,15 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
+     }
+ }
+ 
++// DBG: non-blocking form of smp_wait.
++bool spin_table_busy(int cpu)
++{
++    struct spin_table *target = &spin_table[cpu];
++    dc_civac_range(target, sizeof(*target));
++    sysop("dsb sy");
++    return target->target != 0;
++}
++
+ u64 smp_wait(int cpu)
+ {
+     if (cpu >= MAX_CPUS)
+diff --git a/src/smp.h b/src/smp.h
+index cac97b1b..4567b6a5 100644
+--- a/src/smp.h
++++ b/src/smp.h
+@@ -27,6 +27,7 @@ void smp_stop_secondaries(bool deep_sleep);
+ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3);
+ 
+ u64 smp_wait(int cpu);
++bool spin_table_busy(int cpu);
+ 
+ bool smp_is_alive(int cpu);
+ uint64_t smp_get_mpidr(int cpu);
