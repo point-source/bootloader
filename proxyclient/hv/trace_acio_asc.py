@@ -91,7 +91,30 @@ class AcioASCTracer(ASCTracer):
                      f"r1={getattr(r1, 'value', r1)}: {type(e).__name__}: {e}")
 
 
+class MailboxWatchTracer(ASCTracer):
+    """Raw mailbox words for a standard ASC (mailbox at reg[0] + 0x8000),
+    decoding only the management endpoint. Never reads shared memory, so it
+    is safe on any coprocessor; use it to see whether one is active."""
+    ENDPOINTS = {0: Management}
+
+    def handle_msg(self, direction, r0, r1):
+        try:
+            super().handle_msg(direction, r0, r1)
+        except Exception as e:
+            self.log(f"undecodable message dir={direction}: {type(e).__name__}: {e}")
+
+
 _asc_tracers = globals().get("_asc_tracers", {})
+
+
+def asc_watch(*names, verbose=2):
+    for name in names:
+        if name in _asc_tracers:
+            _asc_tracers[name].stop()
+        t = MailboxWatchTracer(hv, f"/arm-io/{name}", verbose=verbose)
+        t.start()
+        _asc_tracers[name] = t
+        print(f"watching {name} mailbox at {t.dev.get_reg(0)[0] + 0x8000:#x}")
 
 
 def asc_trace(*names, verbose=2):

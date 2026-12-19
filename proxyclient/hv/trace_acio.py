@@ -66,9 +66,15 @@ class AcioRawTracer(Tracer):
             addr, size = self.dev.get_reg(i)
             if not size:
                 continue
-            self.zones.append((i, addr, size))
-            self.hv.add_tracer(irange(addr, size), self.ident, self.mode,
-                               self.evt_raw, self.evt_raw, reg_index=i, base=addr)
+            # regs may map an index to a list of (offset, size) windows
+            # inside that range, to trace only part of it.
+            windows = [(0, size)]
+            if isinstance(self.regs, dict) and self.regs[i] is not None:
+                windows = self.regs[i]
+            for off, wsize in windows:
+                self.zones.append((i, addr + off, wsize))
+                self.hv.add_tracer(irange(addr + off, wsize), self.ident, self.mode,
+                                   self.evt_raw, self.evt_raw, reg_index=i, base=addr)
 
     def stop(self):
         self._flush_repeat()
@@ -105,7 +111,7 @@ class AcioRawTracer(Tracer):
         # against other host-timestamped logs (such as the vuart) to within a batch.
         ts = time.time()
         self.log(f"[{ts:.3f}] MMIO: {t}.{width:<2}{m} {self.label}[{reg_index}]+"
-                 f"{evt.addr - base:#07x} = {evt.data:#x}{pc}")
+                 f"{evt.addr - base:#07x} @{evt.addr:#x} = {evt.data:#x}{pc}")
 
     def summary(self):
         """Print how often each register was accessed, busiest first."""
@@ -150,13 +156,17 @@ def _acio_start(paths, verbose, regs=None):
         t.start()
         _acio_tracers[path] = t
         print(f"trace_acio: tracing {path} ({len(t.zones)} ranges)")
+        for i, addr, size in t.zones:
+            print(f"    {t.label}[{i}] {addr:#x} +{size:#x}")
 
 
 def acio_trace(*names, verbose=2, regs=None):
     """Trace only the named nodes. Accepts either full node names
     ("acio1", "atc-phy0") or bare prefixes ("apciec" = every apciecN).
     regs limits a node to some of its reg ranges, e.g.
-    regs={"atc-phy0": [2, 5, 7, 8, 14, 39]}. Any node in /arm-io can be named."""
+    regs={"atc-phy0": [2, 5, 7, 8, 14, 39]}, or as a dict of index to a list of
+    (offset, size) windows (None = the whole range), e.g.
+    regs={"pmgr": {0: [(0x300, 0x100)]}}. Any node in /arm-io can be named."""
     existing = {c.name for c in hv.adt["/arm-io"]}
     paths = []
     for n in names:
