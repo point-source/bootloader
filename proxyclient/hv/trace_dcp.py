@@ -39,13 +39,22 @@ def get_dcp_device(dev_type, dcp):
         raise KeyError(dev_type)
 
 dcp_name = os.environ.get("TRACE_DCP", "dcp0")
+# TRACE_DCP_PASSIVE=1: decode mailbox/EPIC traffic only. Skip the raw MMIO
+# trace of the DCP's second reg range and the dispext DART tracer; keep only
+# the DCP DART tracker, which the decoder needs to read message buffers.
+dcp_passive = bool(os.environ.get("TRACE_DCP_PASSIVE", ""))
 
-trace_device(get_dcp_device(DCPDevType.DCP, dcp_name), True, ranges=[1])
+if not dcp_passive:
+    trace_device(get_dcp_device(DCPDevType.DCP, dcp_name), True, ranges=[1])
 
 DARTTracer = DARTTracer._reloadcls()
 ASCTracer = ASCTracer._reloadcls()
 
 iomon = RegMonitor(hv.u, ascii=True)
+if dcp_passive:
+    # No shared-memory monitoring or dumps in passive mode.
+    iomon.add = lambda *a, **k: None
+    iomon.poll = lambda *a, **k: None
 
 class AFKRingBufSniffer(AFKRingBuf):
     def __init__(self, ep, state, base, size):
@@ -1133,6 +1142,13 @@ class HDCPService(EPICEp):
         DCPDPTXHDCPAuthSessionTracer
     ]
 
+    def handle_ipc(self, data, dir=None):
+        # Authentication traffic: in passive mode log only that it happened.
+        if dcp_passive:
+            self.log(f"{dir}EPIC: {len(data)} bytes (HDCP payload not logged)")
+            return
+        return super().handle_ipc(data, dir)
+
 class RemoteAllocService(EPICEp):
     NAME = "remotealloc"
 
@@ -1460,8 +1476,9 @@ dcp_sid = u.adt[get_dcp_device(DCPDevType.DART_DCP, dcp_name)][0].reg
 dart_dcp_tracer = DARTTracer(hv, get_dcp_device(DCPDevType.DART_DCP, dcp_name))
 dart_dcp_tracer.start()
 
-dart_disp0_tracer = DARTTracer(hv, get_dcp_device(DCPDevType.DART_DISP, dcp_name))
-dart_disp0_tracer.start()
+if not dcp_passive:
+    dart_disp0_tracer = DARTTracer(hv, get_dcp_device(DCPDevType.DART_DISP, dcp_name))
+    dart_disp0_tracer.start()
 
 def readmem_iova(addr, size, readfn):
     try:

@@ -138,5 +138,7 @@ def asc_stop():
     _asc_tracers.clear()
 
 
-if not _asc_tracers:
+# Set ASC_NO_DEFAULT = True in the shell before loading to arm nothing by
+# default (e.g. to use only asc_watch(), which never reads shared memory).
+if not _asc_tracers and not globals().get("ASC_NO_DEFAULT"):
     asc_trace("acio-cpu1", "acio-phy-cpu1")
