@@ -278,6 +278,12 @@ def nhi_trace(*acios):
     """Trace ring 0 of the named ACIOs (default acio0), replacing any running tracers."""
     nhi_stop()
     for acio in acios or ("acio0",):
+        try:
+            hv.adt[f"/arm-io/{acio}"]
+        except KeyError:
+            # e.g. the port the HV tether uses is pruned from the guest ADT
+            print(f"trace_nhi: /arm-io/{acio} not in the guest ADT, skipping")
+            continue
         t = NHIRing0Tracer(hv, acio)
         t.start()
         _nhi_tracers[acio] = t
